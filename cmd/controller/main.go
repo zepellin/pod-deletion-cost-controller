@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/klog/v2"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 
 	"github.com/zepellin/pod-deletion-cost-controller/internal/config"
@@ -77,6 +78,10 @@ func run() error {
 	flag.Parse()
 
 	log := newLogger(opts.logLevel)
+	// Keep every line JSON, including the error main logs when startup fails and
+	// client-go's leader election messages.
+	slog.SetDefault(log)
+	klog.SetSlogLogger(log)
 
 	cfg, err := config.Load(opts.configPath)
 	if err != nil {
