@@ -1,6 +1,8 @@
 package strategy_test
 
 import (
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -242,6 +244,85 @@ func TestEscalatingWeighted_ZeroReferenceFallsBackToStep(t *testing.T) {
 	}
 }
 
+// ── Guarantees shared by both escalating strategies ───────────────────────────
+
+var escalatingNames = []string{strategy.NameEscalating, strategy.NameEscalatingWeighted}
+
+func mustNew(t *testing.T, name string, p strategy.Params) strategy.Strategy {
+	t.Helper()
+	s, err := strategy.New(name, p)
+	if err != nil {
+		t.Fatalf("New(%q): %v", name, err)
+	}
+	return s
+}
+
+// Cost and step are both int32, so their sum can exceed the type. Wrapping around
+// would hand the longest-running pod the lowest cost of all.
+func TestEscalatingStrategies_DoNotOverflow(t *testing.T) {
+	for _, name := range escalatingNames {
+		t.Run(name, func(t *testing.T) {
+			s := mustNew(t, name, strategy.Params{
+				CPUThreshold:           threshold100m,
+				EscalatingStep:         1_500_000_000,
+				EscalatingMax:          math.MaxInt32,
+				EscalatingCPUReference: *busy(), // busy() earns exactly one step
+			})
+			for i, want := range []int32{1_500_000_000, math.MaxInt32, math.MaxInt32} {
+				if got := s.Decide("p1", busy()); got.Cost != want {
+					t.Errorf("tick %d: want %d, got %d", i+1, want, got.Cost)
+				}
+			}
+		})
+	}
+}
+
+// Whatever idleCost is, a pod must outrank idle pods from its first busy cycle.
+func TestEscalatingStrategies_BusyOutranksIdle(t *testing.T) {
+	for _, name := range escalatingNames {
+		for _, idleCost := range []int32{-10000, 0, 5000} {
+			t.Run(fmt.Sprintf("%s/idleCost=%d", name, idleCost), func(t *testing.T) {
+				s := mustNew(t, name, strategy.Params{
+					CPUThreshold:   threshold100m,
+					IdleCost:       idleCost,
+					EscalatingStep: 1000,
+				})
+				idleGot, busyGot := s.Decide("idle", idle()), s.Decide("busy", busy())
+				if busyGot.Cost <= idleGot.Cost {
+					t.Errorf("busy pod costs %d, idle pod costs %d", busyGot.Cost, idleGot.Cost)
+				}
+			})
+		}
+	}
+}
+
+func TestEscalatingStrategies_MetricsGapKeepsProtection(t *testing.T) {
+	for _, name := range escalatingNames {
+		t.Run(name, func(t *testing.T) {
+			s := mustNew(t, name, strategy.Params{
+				CPUThreshold:           threshold100m,
+				NoMetricsCost:          10000,
+				EscalatingStep:         6000,
+				EscalatingCPUReference: *busy(), // busy() earns exactly one step
+			})
+
+			s.Decide("p1", busy()) // 6000
+			// Below noMetricsCost the configured value still applies.
+			if got := s.Decide("p1", nil); got.Cost != 10000 || got.Class != strategy.ClassNoMetrics {
+				t.Errorf("gap after 1 tick: got {%d %s}, want {10000 %s}", got.Cost, got.Class, strategy.ClassNoMetrics)
+			}
+			s.Decide("p1", busy()) // 12000
+			if got := s.Decide("p1", nil); got.Cost != 12000 || got.Class != strategy.ClassNoMetrics {
+				t.Errorf("gap after 2 ticks: got {%d %s}, want {12000 %s}", got.Cost, got.Class, strategy.ClassNoMetrics)
+			}
+			// The gap neither advances nor resets the counter.
+			if got := s.Decide("p1", busy()); got.Cost != 18000 {
+				t.Errorf("after the gap: want 18000, got %d", got.Cost)
+			}
+		})
+	}
+}
+
 // ── New / Validate ────────────────────────────────────────────────────────────
 
 func TestNew_SelectsStrategy(t *testing.T) {
@@ -307,6 +388,12 @@ func TestNew_EscalatingDefaults(t *testing.T) {
 			wantStep: 1000,
 			wantMax:  1_000_000,
 		},
+		{
+			name:     "step falls back when busyCost is negative",
+			params:   strategy.Params{BusyCost: -100, IdleCost: -1000},
+			wantStep: 1000,
+			wantMax:  1_000_000,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -369,12 +456,43 @@ func TestNew_EscalatingWeightedDefaults(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	for _, name := range append(strategy.Names(), "") {
-		if err := strategy.Validate(name); err != nil {
+		if err := strategy.Validate(name, strategy.Params{}); err != nil {
 			t.Errorf("Validate(%q): unexpected error %v", name, err)
 		}
 	}
-	if err := strategy.Validate("nope"); err == nil {
+	if err := strategy.Validate("nope", strategy.Params{}); err == nil {
 		t.Error("Validate(\"nope\"): expected error, got nil")
+	}
+}
+
+// Parameters under which busy pods would not outrank idle ones turn the
+// controller against the workload it is meant to protect.
+func TestValidate_RejectsInvertedCosts(t *testing.T) {
+	tests := []struct {
+		name     string
+		strategy string
+		params   strategy.Params
+		want     string // substring of the error, "" if the params are valid
+	}{
+		{"threshold: busy below idle", strategy.NameThreshold, strategy.Params{BusyCost: -1}, "busyCost"},
+		{"threshold: equal costs only set the label", strategy.NameThreshold, strategy.Params{}, ""},
+		{"escalating: negative step", strategy.NameEscalating, strategy.Params{EscalatingStep: -1}, "escalatingStep"},
+		{"escalating: ceiling at idle", strategy.NameEscalating, strategy.Params{IdleCost: 500, EscalatingMax: 500}, "escalatingMax"},
+		{"escalating: idle above the default ceiling", strategy.NameEscalating, strategy.Params{IdleCost: 2_000_000}, "escalatingMax"},
+		{"escalating: busyCost is not used", strategy.NameEscalating, strategy.Params{BusyCost: -1}, ""},
+		{"weighted: negative step", strategy.NameEscalatingWeighted, strategy.Params{EscalatingStep: -1}, "escalatingStep"},
+		{"weighted: ceiling below idle", strategy.NameEscalatingWeighted, strategy.Params{IdleCost: 500, EscalatingMax: 1}, "escalatingMax"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := strategy.Validate(tt.strategy, tt.params)
+			switch {
+			case tt.want == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)):
+				t.Errorf("got error %v, want one naming %q", err, tt.want)
+			}
+		})
 	}
 }
 

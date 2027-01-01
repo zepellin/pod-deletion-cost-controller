@@ -52,10 +52,14 @@ type Params struct {
 func Names() []string { return []string{NameThreshold, NameEscalating, NameEscalatingWeighted} }
 
 // New builds the strategy called name. An empty name selects the default.
-// It is the single place that knows which names exist.
+// It is the single place that knows which names exist, and it rejects parameters
+// that would make a busy pod cheaper to delete than an idle one.
 func New(name string, p Params) (Strategy, error) {
 	switch name {
 	case "", NameThreshold:
+		if p.BusyCost < p.IdleCost {
+			return nil, fmt.Errorf("busyCost (%d) must not be lower than idleCost (%d): busy pods would be deleted first", p.BusyCost, p.IdleCost)
+		}
 		return &Threshold{
 			CPUThreshold:  p.CPUThreshold,
 			BusyCost:      p.BusyCost,
@@ -64,14 +68,22 @@ func New(name string, p Params) (Strategy, error) {
 		}, nil
 
 	case NameEscalating:
-		return newEscalating(p), nil
+		e, err := newEscalating(p)
+		if err != nil {
+			return nil, err
+		}
+		return e, nil
 
 	case NameEscalatingWeighted:
+		e, err := newEscalating(p)
+		if err != nil {
+			return nil, err
+		}
 		ref := p.EscalatingCPUReference
 		if ref.IsZero() {
 			ref = resource.MustParse(defaultEscalatingCPUReference)
 		}
-		return &EscalatingWeighted{Escalating: *newEscalating(p), CPUReference: ref}, nil
+		return &EscalatingWeighted{Escalating: *e, CPUReference: ref}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown strategy %q (valid: %s)", name, strings.Join(Names(), ", "))
@@ -80,11 +92,14 @@ func New(name string, p Params) (Strategy, error) {
 
 // newEscalating applies the escalating defaults. It is shared by both escalating
 // strategies, which differ only in how the step is applied.
-func newEscalating(p Params) *Escalating {
+func newEscalating(p Params) (*Escalating, error) {
 	step := p.EscalatingStep
+	if step < 0 {
+		return nil, fmt.Errorf("escalatingStep (%d) must not be negative: busy pods would get cheaper to delete over time", step)
+	}
 	if step == 0 {
 		step = p.BusyCost / 10
-		if step == 0 {
+		if step <= 0 {
 			step = defaultEscalatingStep
 		}
 	}
@@ -92,19 +107,21 @@ func newEscalating(p Params) *Escalating {
 	if max == 0 {
 		max = defaultEscalatingMax
 	}
+	if max <= p.IdleCost {
+		return nil, fmt.Errorf("escalatingMax (%d) must be higher than idleCost (%d): busy pods would not outrank idle ones", max, p.IdleCost)
+	}
 	return &Escalating{
 		CPUThreshold:  p.CPUThreshold,
 		Step:          step,
 		Max:           max,
 		ResetCost:     p.IdleCost,
 		NoMetricsCost: p.NoMetricsCost,
-	}
+	}, nil
 }
 
-// Validate reports whether name selects a known strategy. It defers to New so
-// the set of valid names cannot drift from the set New can actually build; the
-// strategy it builds is discarded.
-func Validate(name string) error {
-	_, err := New(name, Params{})
+// Validate reports whether New would accept name and p. It defers to New so the
+// two cannot drift apart; the strategy it builds is discarded.
+func Validate(name string, p Params) error {
+	_, err := New(name, p)
 	return err
 }

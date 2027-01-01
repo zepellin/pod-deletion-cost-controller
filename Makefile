@@ -30,12 +30,14 @@ test-unit:
 	go test -race ./cmd/... ./internal/config/... ./internal/metrics/... \
 		./internal/strategy/... ./internal/telemetry/...
 
-# Full test suite including envtest integration tests.
+# Full test suite including envtest integration tests. The assets path is
+# resolved in its own step so that a setup-envtest failure stops the target;
+# inlined into the go test line, its exit status would be ignored.
 test: test-unit
 	@mkdir -p $(ENVTEST_ASSETS)
-	KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) \
-		--bin-dir $(abspath $(ENVTEST_ASSETS)) -p path)" \
-		go test ./...
+	assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) \
+		--bin-dir $(abspath $(ENVTEST_ASSETS)) -p path)" && \
+		KUBEBUILDER_ASSETS="$$assets" go test ./...
 
 clean:
 	rm -rf $(BIN_DIR)

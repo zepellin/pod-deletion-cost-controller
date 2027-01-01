@@ -86,6 +86,28 @@ jobs:
             exit 1
           fi
 
+      - name: Render PodDisruptionBudget with maxUnavailable=0
+        run: |
+          helm template pdcc helm/pod-deletion-cost-controller \
+            --set podDisruptionBudget.enabled=true \
+            --set podDisruptionBudget.maxUnavailable=0 \
+            | grep -x '  maxUnavailable: 0'
+
+      - name: Render as a dependency of another chart
+        run: |
+          mkdir /tmp/parent
+          cat > /tmp/parent/Chart.yaml <<EOF
+          apiVersion: v2
+          name: parent
+          version: 0.0.0
+          dependencies:
+            - name: pod-deletion-cost-controller
+              version: 0.0.0-unreleased
+              repository: file://$PWD/helm/pod-deletion-cost-controller
+          EOF
+          helm dependency update /tmp/parent
+          helm template parent /tmp/parent >/dev/null
+
   helm-install:
     name: Helm install test
     runs-on: ubuntu-latest
@@ -117,11 +139,15 @@ jobs:
       - name: Load image into kind
         run: kind load docker-image pod-deletion-cost-controller:ci
 
+      - name: Create namespace enforcing the restricted Pod Security Standard
+        run: |
+          kubectl create namespace pdcc-system
+          kubectl label namespace pdcc-system pod-security.kubernetes.io/enforce=restricted
+
       - name: Install chart
         run: |
           helm install pdcc ./helm/pod-deletion-cost-controller \
             --namespace pdcc-system \
-            --create-namespace \
             --set image.repository=pod-deletion-cost-controller \
             --set image.tag=ci \
             --set image.pullPolicy=Never \

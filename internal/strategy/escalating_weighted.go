@@ -25,22 +25,7 @@ type EscalatingWeighted struct {
 }
 
 func (w *EscalatingWeighted) Decide(uid types.UID, cpu *resource.Quantity) Decision {
-	if w.costs == nil {
-		w.costs = make(map[types.UID]int32)
-	}
-	if cpu == nil {
-		return Decision{Cost: w.NoMetricsCost, Class: ClassNoMetrics}
-	}
-	if cpu.Cmp(w.CPUThreshold) <= 0 {
-		delete(w.costs, uid)
-		return Decision{Cost: w.ResetCost, Class: ClassIdle}
-	}
-	next := int64(w.costs[uid]) + w.increment(cpu)
-	if next > int64(w.Max) {
-		next = int64(w.Max)
-	}
-	w.costs[uid] = int32(next)
-	return Decision{Cost: int32(next), Class: ClassBusy}
+	return w.decide(uid, cpu, func() int64 { return w.increment(cpu) })
 }
 
 // increment is Step scaled by cpu/CPUReference. Busy pods always gain at least 1

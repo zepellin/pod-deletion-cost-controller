@@ -4,7 +4,7 @@ A Kubernetes controller that prevents HPA scale-down from terminating pods that 
 
 It does this by continuously annotating pods with [`controller.kubernetes.io/pod-deletion-cost`](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost) based on their real-time CPU usage. The ReplicaSet controller uses this annotation when choosing which pod to remove during scale-down: **lower cost = preferred for deletion**. Busy pods get a high cost so they are spared; idle pods get a low cost so they are picked first.
 
-Alongside the annotation, each pod is also labeled `pdcc/task-state: busy` or `pdcc/task-state: idle`. The annotation only influences *which* pod a ReplicaSet picks when its replica count is reduced — it has no effect on voluntary disruptions (node drains, cluster-autoscaler/Karpenter consolidation), which go through the Eviction API and are governed by PodDisruptionBudgets instead. The label lets you write a PDB that participates in that decision, e.g. one scoped to `pdcc/task-state: idle` with `minAvailable: 100%`, so voluntary disruptions can't take down more idle capacity than the workload can currently spare.
+Alongside the annotation, each pod is also labeled `pdcc/task-state: busy` or `pdcc/task-state: idle`. The annotation only influences *which* pod a ReplicaSet picks when its replica count is reduced — it does not protect pods from voluntary disruptions (node drains, cluster-autoscaler/Karpenter consolidation), which go through the Eviction API and are governed by PodDisruptionBudgets instead. The label lets you write a PDB that covers exactly the busy pods: see [Protecting busy pods from evictions](#protecting-busy-pods-from-evictions).
 
 ## Problem
 
@@ -15,8 +15,8 @@ If you run a workload that processes files of varying size — from small text d
 ```text
 every syncInterval (default 60s):
   for each configured target (namespace + labelSelector):
-    for each matching pod in Running phase:
-      get CPU from metrics-server
+    list the matching pods, and their CPU usage from metrics-server
+    for each pod in Running phase:
       if CPU > busyCPUThreshold  → annotate with busyCost, label pdcc/task-state=busy   (high, protected)
       if CPU ≤ busyCPUThreshold  → annotate with idleCost, label pdcc/task-state=idle   (low, preferred for deletion)
       if metrics not available   → annotate with noMetricsCost, label pdcc/task-state=busy (high, pod is starting up)
@@ -38,7 +38,7 @@ Install from the OCI registry (no `helm repo add` needed):
 
 ```bash
 helm install pdcc oci://ghcr.io/zepellin/charts/pod-deletion-cost-controller \
-  --version 0.3.2 \
+  --version 0.5.0 \
   --namespace pdcc-system \
   --create-namespace \
   --set config.targets[0].namespace=default \
@@ -50,7 +50,7 @@ To deploy with a custom values file instead (recommended for multiple targets):
 
 ```bash
 helm install pdcc oci://ghcr.io/zepellin/charts/pod-deletion-cost-controller \
-  --version 0.3.2 \
+  --version 0.5.0 \
   --namespace pdcc-system \
   --create-namespace \
   --values my-values.yaml
@@ -60,7 +60,7 @@ To upgrade an existing release:
 
 ```bash
 helm upgrade pdcc oci://ghcr.io/zepellin/charts/pod-deletion-cost-controller \
-  --version 0.3.2 \
+  --version 0.5.0 \
   --namespace pdcc-system \
   --values my-values.yaml
 ```
@@ -101,7 +101,7 @@ busyCPUThreshold: "500m"
 
 # pod-deletion-cost assigned to busy pods (CPU > threshold).
 # Higher value = less likely to be chosen for deletion.
-# Range: any int32. Default: 10000.
+# Range: any int32, but not lower than idleCost. Default: 10000.
 busyCost: 10000
 
 # pod-deletion-cost assigned to idle pods (CPU ≤ threshold).
@@ -139,6 +139,7 @@ targets:
     # escalatingStep: cost added per busy sync cycle (default: busyCost / 10).
     escalatingStep: 1000
     # escalatingMax: cost ceiling for the escalating strategies (default: 1000000).
+    # Must be higher than idleCost.
     escalatingMax: 1000000
 
   - namespace: "rendering"
@@ -151,6 +152,8 @@ targets:
     escalatingCPUReference: "1000m"
     escalatingMax: 1000000
 ```
+
+The controller checks this file when it starts and exits with an error that names the problem, for example an unknown key, an invalid label selector, or costs that would rank busy pods below idle ones.
 
 ### Helm values
 
@@ -188,8 +191,8 @@ The controller is configured entirely through `config.*` in `values.yaml`. All o
 | `resources.limits.memory` | `128Mi` | Controller memory limit |
 | `serviceAccount.create` | `true` | Create a ServiceAccount for the controller |
 | `serviceAccount.name` | _(generated)_ | ServiceAccount name; defaults to the fullname template |
-| `serviceAccount.annotations` | `{}` | Annotations on the ServiceAccount (e.g. for IRDA/Workload Identity) |
-| `podSecurityContext` | `runAsNonRoot`, uid/gid `65532` | Pod-level security context |
+| `serviceAccount.annotations` | `{}` | Annotations on the ServiceAccount (e.g. for IRSA/Workload Identity) |
+| `podSecurityContext` | `runAsNonRoot`, uid/gid `65532`, seccomp `RuntimeDefault` | Pod-level security context. The defaults meet the [`restricted`](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted) Pod Security Standard |
 | `securityContext` | no privilege escalation, read-only rootfs, all capabilities dropped | Container-level security context |
 | `podAnnotations` | `{}` | Extra annotations on the controller pod |
 | `nodeSelector` / `tolerations` / `affinity` | `{}` / `[]` / `{}` | Standard scheduling controls |
@@ -218,17 +221,18 @@ This is suitable for most workloads where a pod is clearly busy or idle.
 
 **`escalating`** — cost grows the longer a pod stays busy:
 
-- Each sync cycle where CPU > `busyCPUThreshold`, the cost is incremented by `escalatingStep` (default: `busyCost / 10`), up to `escalatingMax` (default: `1000000`).
+- Each sync cycle where CPU > `busyCPUThreshold`, the cost is incremented by `escalatingStep` (default: `busyCost / 10`), up to `escalatingMax` (default: `1000000`). It starts from `idleCost` if that is positive, otherwise from `0`.
 - When the pod goes idle, cost resets to `idleCost`.
+- While metrics are unavailable, the pod keeps the cost it has reached, or gets `noMetricsCost` if that is higher.
 
-This gives long-running jobs stronger protection over time, so a pod that has been busy for ten sync cycles is far less likely to be evicted than one that just started processing.
+This gives long-running jobs stronger protection over time, so a pod that has been busy for ten sync cycles is far less likely to be picked for deletion than one that just started processing.
 
 **`escalating-weighted`** — cost grows with how _hard_ the pod is working, not just how long:
 
 - Each sync cycle where CPU > `busyCPUThreshold`, the cost is incremented by `escalatingStep × (CPU ÷ escalatingCPUReference)`, up to `escalatingMax`.
 - `escalatingCPUReference` (default: `1000m`, one core) is the usage that earns exactly one full step, so `escalatingStep` reads as "cost per core-cycle". With the default reference, a pod at `1000m` gains ten times as much per cycle as a pod at `100m`.
 - A busy pod always gains at least `1`, so a pod just above the threshold still escalates rather than sitting at zero.
-- When the pod goes idle, cost resets to `idleCost`, exactly as with `escalating`.
+- The starting cost, the reset when the pod goes idle and the handling of missing metrics are the same as with `escalating`.
 
 Use this when the _amount of work already done_ is what makes a restart expensive: a pod chewing through a full core has more in flight to lose than one idling just above the busy threshold.
 
@@ -261,7 +265,7 @@ Worked example with the settings above — two pods busy for the same three cycl
 | 2 | 4000 | 500 |
 | 3 | 6000 | 750 |
 
-If the cluster autoscaler needs to remove one, `renderer-b` is the cheaper choice at every point.
+If the ReplicaSet has to remove one, `renderer-b` is the cheaper choice at every point.
 
 ### Sidecar containers
 
@@ -276,6 +280,32 @@ targets:
     containers:
       - main         # only count the main application container
 ```
+
+If a pod has metrics but none for the listed containers, for example because of a typo, its CPU usage is unknown. The controller then logs a warning and protects the pod with `noMetricsCost`.
+
+### Protecting busy pods from evictions
+
+The annotation only matters when a ReplicaSet scales down. To keep node drains and node consolidation away from working pods as well, add a PodDisruptionBudget that selects them by label:
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: video-processor-busy
+  namespace: default
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: video-processor
+      pdcc/task-state: busy
+```
+
+Busy pods can then not be evicted until they go idle, while idle pods can still be moved. Before you use it:
+
+- **Select `busy`, not `idle`.** A budget for the idle pods does the opposite: it holds on to those and leaves the busy ones evictable.
+- **Drains wait for busy pods.** `kubectl drain` [does not complete](https://kubernetes.io/docs/tasks/run-application/configure-pdb/#specifying-a-poddisruptionbudget) as long as one is left on the node. While metrics are unavailable every pod counts as busy, and if the controller is down the labels stay as they are.
+- **Don't combine it with another budget for the same pods.** Kubernetes [doesn't allow evicting](https://kubernetes.io/docs/tasks/run-application/configure-pdb/#arbitrary-controllers-and-selectors) a pod that matches more than one, so a drain fails with an error instead of waiting.
 
 ## Usage examples
 
@@ -322,18 +352,22 @@ config:
 To see per-pod decisions on every sync:
 
 ```bash
-helm upgrade pdcc ./helm/pod-deletion-cost-controller \
+helm upgrade pdcc oci://ghcr.io/zepellin/charts/pod-deletion-cost-controller \
+  --version 0.5.0 \
   --namespace pdcc-system \
+  --reuse-values \
   --set logLevel=debug
 ```
+
+Use the version you have installed. Without `--reuse-values`, Helm would reset everything else to the chart defaults, including `config.targets`.
 
 Log output is structured JSON (one line per event):
 
 ```json
-{"time":"...","level":"DEBUG","msg":"cost decided","pod":"worker-abc","namespace":"default","cpu":"450m","cost":10000}
-{"time":"...","level":"DEBUG","msg":"cost decided","pod":"worker-xyz","namespace":"default","cpu":"8m","cost":0}
-{"time":"...","level":"DEBUG","msg":"metrics not yet available","pod":"worker-new","namespace":"default"}
-{"time":"...","level":"INFO","msg":"annotation updated","pod":"worker-xyz","namespace":"default","from":"10000","to":"0"}
+{"time":"...","level":"DEBUG","msg":"cost decided","pod":"worker-abc","namespace":"default","cpu":"250335040n","cost":10000,"class":"busy"}
+{"time":"...","level":"DEBUG","msg":"cost decided","pod":"worker-xyz","namespace":"default","cpu":"190570n","cost":0,"class":"idle"}
+{"time":"...","level":"DEBUG","msg":"cost decided (no metrics)","pod":"worker-new","namespace":"default","reason":"not_found","cost":10000,"class":"no_metrics"}
+{"time":"...","level":"INFO","msg":"pod state updated","pod":"worker-xyz","namespace":"default","cost_from":"10000","cost_to":"0","state_from":"busy","state_to":"idle"}
 ```
 
 ## Observability
@@ -352,7 +386,7 @@ The controller serves health and Prometheus endpoints on `--health-addr` (`:8080
 | `pdcc_sync_duration_seconds` | histogram | — | Duration of a full sync across all targets |
 | `pdcc_pods_managed` | gauge | `namespace`, `cost_class` (`idle`, `busy`, `no_metrics`) | Running pods under management, rebuilt each cycle |
 | `pdcc_annotation_patches_total` | counter | `namespace`, `result` (`updated`, `gone`, `error`) | Annotation patches attempted; `gone` means the pod was deleted mid-cycle, which is routine |
-| `pdcc_metrics_unavailable_total` | counter | `namespace`, `reason` (`not_found`, `error`) | Pods whose CPU metrics could not be read |
+| `pdcc_metrics_unavailable_total` | counter | `namespace`, `reason` (`not_found`, `no_container`, `error`) | Pods whose CPU usage is unknown: not scraped yet, no metrics for the configured `containers`, or the metrics request failed |
 | `pdcc_leader` | gauge | — | `1` if this replica is running the sync loop, `0` if standing by |
 | `pdcc_last_sync_timestamp_seconds` | gauge | — | Unix timestamp of the last completed sync cycle |
 
@@ -432,7 +466,7 @@ Leader election is **automatically enabled when `replicaCount` is greater than 1
 
 ```bash
 helm install pdcc oci://ghcr.io/zepellin/charts/pod-deletion-cost-controller \
-  --version 0.3.2 \
+  --version 0.5.0 \
   --namespace pdcc-system \
   --create-namespace \
   --set replicaCount=2 \
@@ -461,10 +495,19 @@ podDisruptionBudget:
 
 ## Limitations
 
+- **Deletion cost is a preference, not a guarantee.** Kubernetes honours it [on a best-effort basis](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost). In particular, the ReplicaSet controller [deletes pods that are not Ready first](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/controller/controller_utils.go#L841-L866), whatever their cost, so don't let a pod fail its readiness probe to signal that it is busy.
+- **Every change is an API write.** Kubernetes [advises against](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost) updating this annotation frequently, such as from a metric value, because of the number of pod updates it generates. The controller only patches pods whose cost or state has changed, at no more than about 20 requests per second. With `threshold` that is one patch per transition, but the escalating strategies patch every busy pod on every cycle until it reaches `escalatingMax`. Choose `syncInterval` accordingly: 1,200 busy pods take about a minute.
+- **Karpenter can write the same annotation.** With its [`PodDeletionCostManagement`](https://karpenter.sh/docs/concepts/pod-deletion-cost/) feature gate (alpha, off by default), Karpenter overwrites or removes the annotation on the pods of its nodes, and the two controllers keep undoing each other's changes. Leave the gate off where you use this controller.
 - **CPU is the only signal.** The controller has no way to know that a pod is "busy" by other means (open file handles, queue depth, network I/O). If your workload's CPU profile during processing is similar to idle, the threshold approach will not work reliably — consider exposing a custom metric instead.
-- **metrics-server required.** If your cluster uses the Prometheus Adapter to serve `metrics.k8s.io`, verify that `kubectl top pods` works in your target namespaces. If the metrics API is unavailable, the controller logs a warning and protects all pods (sets `noMetricsCost`) until metrics recover.
+- **metrics-server required.** If your cluster uses the Prometheus Adapter to serve `metrics.k8s.io`, verify that `kubectl top pods` works in your target namespaces. If the metrics API is unavailable, the controller logs a warning and protects all pods (at least `noMetricsCost`) until metrics recover.
 - **Escalating counters are in-memory.** They are held only by the running leader, so a controller restart or a leader failover resets every pod's escalation to a single increment on the next cycle. This applies to both `escalating` and `escalating-weighted`. Pods keep their last annotation value until then, so protection is never lost — only the accumulated head start.
-- **Annotation is not removed when a pod exits scope.** If you remove a pod's labels or change the `labelSelector`, the pod keeps its last annotation value. This is harmless — the ReplicaSet will simply not include it in deletion-cost ordering once it's no longer part of the managed set.
+- **Annotation and label are not removed when a pod exits scope.** If you change the `labelSelector`, remove a target or uninstall the controller, pods keep their last values, and the ReplicaSet controller still acts on them: a pod that was idle at that moment stays first in line for deletion even when it is working. Remove them yourself:
+
+  ```bash
+  kubectl annotate pods -n <namespace> -l <selector> controller.kubernetes.io/pod-deletion-cost-
+  kubectl label pods -n <namespace> -l <selector> pdcc/task-state-
+  ```
+
 - **Polling, not watching.** Each cycle lists target pods rather than maintaining a watch, so a pod that becomes busy is only noticed at the next tick — worst case one full `syncInterval` late. Listings are served from the API server's watch cache rather than etcd, which keeps the cost low, but a very short `syncInterval` across very large namespaces will still generate meaningful API traffic.
 
 ## License

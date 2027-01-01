@@ -20,32 +20,41 @@ func New(mc metricsclient.Interface) *Client {
 	return &Client{mc: mc}
 }
 
-// PodCPU returns the total CPU usage across the specified containers for the given pod.
-// If containers is empty, all containers reported by the metrics-server are summed
-// (this includes native sidecar containers in k8s 1.29+).
-// Returns a wrapped NotFound error when metrics are not yet available for the pod.
-func (c *Client) PodCPU(ctx context.Context, namespace, podName string, containers []string) (resource.Quantity, error) {
-	pm, err := c.mc.MetricsV1beta1().PodMetricses(namespace).Get(ctx, podName, metav1.GetOptions{})
+// ListPodCPU implements Getter with a single request, which is how the HPA
+// controller and `kubectl top pods` read pod metrics too. Fetching pods one by
+// one would tie the length of a sync cycle to the client-side rate limit.
+func (c *Client) ListPodCPU(ctx context.Context, namespace, labelSelector string, containers []string) (map[string]*resource.Quantity, error) {
+	list, err := c.mc.MetricsV1beta1().PodMetricses(namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
 	if err != nil {
-		return resource.Quantity{}, fmt.Errorf("get pod metrics %s/%s: %w", namespace, podName, err)
+		return nil, fmt.Errorf("list pod metrics: %w", err)
 	}
-	return sumCPU(pm, containers), nil
+	usage := make(map[string]*resource.Quantity, len(list.Items))
+	for i := range list.Items {
+		usage[list.Items[i].Name] = sumCPU(&list.Items[i], containers)
+	}
+	return usage, nil
 }
 
-func sumCPU(pm *metricsv1beta1.PodMetrics, containers []string) resource.Quantity {
+// sumCPU returns nil when none of the selected containers reported CPU usage.
+// That is an unknown, not zero usage: reading it as zero would mark a working
+// pod as idle because of a typo in the containers list.
+func sumCPU(pm *metricsv1beta1.PodMetrics, containers []string) *resource.Quantity {
 	include := make(map[string]bool, len(containers))
 	for _, c := range containers {
 		include[c] = true
 	}
 
-	total := resource.NewMilliQuantity(0, resource.DecimalSI)
+	var total *resource.Quantity
 	for _, cm := range pm.Containers {
 		if len(containers) > 0 && !include[cm.Name] {
 			continue
 		}
 		if cpu, ok := cm.Usage[corev1.ResourceCPU]; ok {
+			if total == nil {
+				total = resource.NewMilliQuantity(0, resource.DecimalSI)
+			}
 			total.Add(cpu)
 		}
 	}
-	return *total
+	return total
 }

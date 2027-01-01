@@ -113,6 +113,46 @@ func TestLoad_InvalidCPUThreshold(t *testing.T) {
 	}
 }
 
+func TestLoad_EmptyFileMeansDefaults(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.SyncInterval != 60*time.Second || cfg.BusyCost != 10000 {
+		t.Errorf("want defaults, got %+v", cfg)
+	}
+}
+
+// Each of these used to load and then misbehave at runtime: panic, fail every
+// cycle, manage pods it was not asked to, or protect the wrong ones.
+func TestLoad_RejectsUnsafeValues(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		want   string // substring that lets the operator find the mistake
+	}{
+		{"zero syncInterval", "syncInterval: 0s", "syncInterval"},
+		{"negative syncInterval", "syncInterval: -5s", "syncInterval"},
+		{"negative busyCPUThreshold", "busyCPUThreshold: -1m", "busyCPUThreshold"},
+		{"misspelled top-level key", "busyCpuThreshold: 50m", "busyCpuThreshold"},
+		{"misspelled target key", "targets: [{namespace: ns1, labelSelector: app=foo, container: [main]}]", "container"},
+		{"missing namespace", "targets: [{labelSelector: app=foo}]", "namespace is required"},
+		{"missing labelSelector", "targets: [{namespace: ns1}]", "labelSelector is required"},
+		{"blank labelSelector", "targets: [{namespace: ns1, labelSelector: ' '}]", "labelSelector is required"},
+		{"unparsable labelSelector", "targets: [{namespace: ns1, labelSelector: 'app in (a'}]", "invalid labelSelector"},
+		{"busyCost below idleCost", "{idleCost: 20000, targets: [{namespace: ns1, labelSelector: app=foo}]}", "target ns1/app=foo: busyCost"},
+		{"negative escalatingStep", "targets: [{namespace: ns1, labelSelector: app=foo, strategy: escalating, escalatingStep: -5}]", "target ns1/app=foo: escalatingStep"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := config.Load(writeConfig(t, tt.config))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got error %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoad_UnknownStrategyRejected(t *testing.T) {
 	path := writeConfig(t, `
 targets:

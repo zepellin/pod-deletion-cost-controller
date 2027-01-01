@@ -1,12 +1,16 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/zepellin/pod-deletion-cost-controller/internal/strategy"
 )
@@ -104,7 +108,11 @@ func Load(path string) (*Config, error) {
 		IdleCost:         0,
 		NoMetricsCost:    10000,
 	}
-	if err := yaml.Unmarshal(data, &r); err != nil {
+	// Reject unknown keys: a misspelled one would otherwise be dropped silently and
+	// leave a default in force. An empty file (io.EOF) is valid and means defaults.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&r); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 
@@ -112,27 +120,50 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid syncInterval %q: %w", r.SyncInterval, err)
 	}
+	if syncInterval <= 0 {
+		return nil, fmt.Errorf("syncInterval %q must be greater than zero", r.SyncInterval)
+	}
 
 	threshold, err := resource.ParseQuantity(r.BusyCPUThreshold)
 	if err != nil {
 		return nil, fmt.Errorf("invalid busyCPUThreshold %q: %w", r.BusyCPUThreshold, err)
 	}
-
-	for _, t := range r.Targets {
-		if err := strategy.Validate(t.Strategy); err != nil {
-			return nil, fmt.Errorf("target %s/%s: %w", t.Namespace, t.LabelSelector, err)
-		}
-		if _, err := parseCPUReference(t); err != nil {
-			return nil, fmt.Errorf("target %s/%s: %w", t.Namespace, t.LabelSelector, err)
-		}
+	if threshold.Sign() < 0 {
+		return nil, fmt.Errorf("busyCPUThreshold %q must not be negative", r.BusyCPUThreshold)
 	}
 
-	return &Config{
+	cfg := &Config{
 		SyncInterval:     syncInterval,
 		BusyCPUThreshold: threshold,
 		BusyCost:         r.BusyCost,
 		IdleCost:         r.IdleCost,
 		NoMetricsCost:    r.NoMetricsCost,
 		Targets:          r.Targets,
-	}, nil
+	}
+	for _, t := range cfg.Targets {
+		if err := cfg.validateTarget(t); err != nil {
+			return nil, fmt.Errorf("target %s/%s: %w", t.Namespace, t.LabelSelector, err)
+		}
+	}
+	return cfg, nil
+}
+
+func (c *Config) validateTarget(t Target) error {
+	// To the API server an empty namespace means every namespace and an empty
+	// selector means every pod, so leaving either out would annotate pods nobody
+	// asked the controller to manage.
+	if t.Namespace == "" {
+		return errors.New("namespace is required")
+	}
+	selector, err := labels.Parse(t.LabelSelector)
+	if err != nil {
+		return fmt.Errorf("invalid labelSelector: %w", err)
+	}
+	if selector.Empty() {
+		return errors.New("labelSelector is required")
+	}
+	if _, err := parseCPUReference(t); err != nil {
+		return err
+	}
+	return strategy.Validate(t.Strategy, c.StrategyParams(t))
 }
