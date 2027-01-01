@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,6 +124,18 @@ func TestLoad_EmptyFileMeansDefaults(t *testing.T) {
 	}
 }
 
+// Helm prints large numbers from values.yaml as floats, so this is how the chart
+// writes a cost of 1000000 and the int32 limits into the ConfigMap.
+func TestLoad_NumbersAsHelmPrintsThem(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, "{busyCost: 1e+06, idleCost: -2.147483648e+09, noMetricsCost: 2.147483647e+09}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BusyCost != 1000000 || cfg.IdleCost != math.MinInt32 || cfg.NoMetricsCost != math.MaxInt32 {
+		t.Errorf("got busyCost %d, idleCost %d, noMetricsCost %d", cfg.BusyCost, cfg.IdleCost, cfg.NoMetricsCost)
+	}
+}
+
 // Each of these used to load and then misbehave at runtime: panic, fail every
 // cycle, manage pods it was not asked to, or protect the wrong ones.
 func TestLoad_RejectsUnsafeValues(t *testing.T) {
@@ -142,6 +155,8 @@ func TestLoad_RejectsUnsafeValues(t *testing.T) {
 		{"unparsable labelSelector", "targets: [{namespace: ns1, labelSelector: 'app in (a'}]", "invalid labelSelector"},
 		{"busyCost below idleCost", "{idleCost: 20000, targets: [{namespace: ns1, labelSelector: app=foo}]}", "target ns1/app=foo: busyCost"},
 		{"negative escalatingStep", "targets: [{namespace: ns1, labelSelector: app=foo, strategy: escalating, escalatingStep: -5}]", "target ns1/app=foo: escalatingStep"},
+		{"fractional escalatingStep", "targets: [{namespace: ns1, labelSelector: app=foo, strategy: escalating, escalatingStep: 0.5}]", "0.5"},
+		{"indented first line, which hid the rest of the file", " busyCost: 5\ntargets: [{namespace: ns1, labelSelector: app=foo}]", "line 2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
