@@ -25,22 +25,40 @@ type Escalating struct {
 }
 
 func (e *Escalating) Decide(uid types.UID, cpu *resource.Quantity) Decision {
+	return e.decide(uid, cpu, func() int64 { return int64(e.Step) })
+}
+
+// decide is the state machine shared by the escalating strategies, which differ
+// only in the increment a busy cycle earns.
+func (e *Escalating) decide(uid types.UID, cpu *resource.Quantity, increment func() int64) Decision {
+	cost, escalated := e.costs[uid]
+
+	if cpu == nil {
+		// A missed scrape says nothing about the work in progress, so it must not
+		// take away protection the pod has already built up.
+		if escalated {
+			return Decision{Cost: max(cost, e.NoMetricsCost), Class: ClassNoMetrics}
+		}
+		return Decision{Cost: e.NoMetricsCost, Class: ClassNoMetrics}
+	}
+	if cpu.Cmp(e.CPUThreshold) <= 0 {
+		delete(e.costs, uid)
+		return Decision{Cost: e.ResetCost, Class: ClassIdle}
+	}
+
+	if !escalated {
+		// Escalate from the idle cost when it is positive. Starting from zero would
+		// rank a freshly busy pod below an idle one.
+		cost = max(e.ResetCost, 0)
+	}
+	// Add in int64: near the top of the int32 range the sum would wrap around to a
+	// negative cost, making the longest-running pod the first to be deleted.
+	next := int32(min(int64(cost)+increment(), int64(e.Max)))
 	if e.costs == nil {
 		e.costs = make(map[types.UID]int32)
 	}
-	if cpu == nil {
-		return Decision{Cost: e.NoMetricsCost, Class: ClassNoMetrics}
-	}
-	if cpu.Cmp(e.CPUThreshold) > 0 {
-		next := e.costs[uid] + e.Step
-		if next > e.Max {
-			next = e.Max
-		}
-		e.costs[uid] = next
-		return Decision{Cost: next, Class: ClassBusy}
-	}
-	delete(e.costs, uid)
-	return Decision{Cost: e.ResetCost, Class: ClassIdle}
+	e.costs[uid] = next
+	return Decision{Cost: next, Class: ClassBusy}
 }
 
 // Prune drops counters for pods that are no longer present. Without this, a pod
