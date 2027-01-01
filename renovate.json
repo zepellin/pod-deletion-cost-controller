@@ -5,5 +5,22 @@
   ],
   "postUpdateOptions": [
     "gomodTidy"
+  ],
+  "packageRules": [
+    {
+      "description": "controller-runtime's envtest needs these at the same version as the other Kubernetes modules. Renovate skips them by default because they are indirect, and its Kubernetes group does not include apiextensions-api.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "indirect"
+      ],
+      "matchPackageNames": [
+        "k8s.io/apiextensions-api",
+        "k8s.io/apiextensions-apiserver"
+      ],
+      "enabled": true,
+      "groupName": "kubernetes monorepo"
+    }
   ]
 }
