@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -79,6 +78,25 @@ func newNamespace(t *testing.T, ctx context.Context) string {
 	return ns.Name
 }
 
+// waitForWatchCache blocks until the API server's watch cache reflects every pod
+// write made so far in ns. The syncer lists with ResourceVersion "0", which
+// returns whatever the cache currently holds, so without this a pod the test has
+// just created or changed can still be missing or out of date.
+func waitForWatchCache(t *testing.T, ctx context.Context, ns string) {
+	t.Helper()
+	latest, err := testK8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list pods: %v", err)
+	}
+	// NotOlderThan makes the API server wait for the cache to catch up.
+	if _, err := testK8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+		ResourceVersion:      latest.ResourceVersion,
+		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
+	}); err != nil {
+		t.Fatalf("wait for watch cache: %v", err)
+	}
+}
+
 // newRunningPod creates a pod and directly sets its status to Phase=Running.
 // In envtest there is no scheduler or kubelet, so status must be set manually
 // via the /status subresource (the API server accepts any status from admin clients).
@@ -108,6 +126,7 @@ func newRunningPod(t *testing.T, ctx context.Context, ns, name string, labels ma
 	if err != nil {
 		t.Fatalf("update pod status %s: %v", name, err)
 	}
+	waitForWatchCache(t, ctx, ns)
 	return updated
 }
 
@@ -121,6 +140,7 @@ func newPendingPod(t *testing.T, ctx context.Context, ns, name string, labels ma
 	if err != nil {
 		t.Fatalf("create pending pod %s: %v", name, err)
 	}
+	waitForWatchCache(t, ctx, ns)
 	// Phase defaults to "" (Pending) when not set.
 	return created
 }
@@ -341,16 +361,8 @@ func TestSyncer_TerminatingPodNotUpdated(t *testing.T) {
 
 	// First sync → pod is running, gets idleCost.
 	syncer := newSyncer(t, defaultConfig(ns, "app=test", nil), cpuGetter(map[string]string{pod.Name: "5m"}))
-	var got string
-	for range 5 {
-		syncer.SyncOnce(ctx)
-		got = getDeletionCost(t, ctx, ns, pod.Name)
-		if got == "0" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got != "0" {
+	syncer.SyncOnce(ctx)
+	if got := getDeletionCost(t, ctx, ns, pod.Name); got != "0" {
 		t.Fatalf("pre-termination: want annotation=0, got %q", got)
 	}
 
@@ -358,6 +370,7 @@ func TestSyncer_TerminatingPodNotUpdated(t *testing.T) {
 	if err := testK8s.CoreV1().Pods(ns).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete pod: %v", err)
 	}
+	waitForWatchCache(t, ctx, ns)
 
 	// Remove finalizer in cleanup so the namespace can be fully cleaned up.
 	t.Cleanup(func() {
