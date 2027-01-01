@@ -189,7 +189,7 @@ The controller is configured entirely through `config.*` in `values.yaml`. All o
 | `serviceAccount.create` | `true` | Create a ServiceAccount for the controller |
 | `serviceAccount.name` | _(generated)_ | ServiceAccount name; defaults to the fullname template |
 | `serviceAccount.annotations` | `{}` | Annotations on the ServiceAccount (e.g. for IRDA/Workload Identity) |
-| `podSecurityContext` | `runAsNonRoot`, uid/gid `65532` | Pod-level security context |
+| `podSecurityContext` | `runAsNonRoot`, uid/gid `65532`, seccomp `RuntimeDefault` | Pod-level security context. The defaults meet the [`restricted`](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted) Pod Security Standard |
 | `securityContext` | no privilege escalation, read-only rootfs, all capabilities dropped | Container-level security context |
 | `podAnnotations` | `{}` | Extra annotations on the controller pod |
 | `nodeSelector` / `tolerations` / `affinity` | `{}` / `[]` / `{}` | Standard scheduling controls |

@@ -22,6 +22,9 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
   fsGroup: 65532
+  # Required by the "restricted" Pod Security Standard.
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -60,8 +63,8 @@ rbac:
 
 podDisruptionBudget:
   enabled: false
-  # minAvailable and maxUnavailable are mutually exclusive; minAvailable takes
-  # precedence if both are set. Ignored when podDisruptionBudget.enabled is false.
+  # A PodDisruptionBudget accepts only one of these. maxUnavailable is used if it is
+  # set, minAvailable otherwise. Ignored when podDisruptionBudget.enabled is false.
   minAvailable: 1
   # maxUnavailable: 1
 
