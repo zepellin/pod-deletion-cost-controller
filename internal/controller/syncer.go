@@ -24,10 +24,9 @@ import (
 const annotationDeletionCost = "controller.kubernetes.io/pod-deletion-cost"
 
 // labelTaskState mirrors the deletion-cost decision as a label, so it can be
-// used in a label selector — e.g. a PodDisruptionBudget with minAvailable:
-// 100% scoped to idle pods, to keep voluntary disruptions (node drains,
-// cluster-autoscaler/Karpenter consolidation) from taking down more idle
-// capacity than the workload can currently spare.
+// used in a label selector — e.g. a PodDisruptionBudget with maxUnavailable: 0
+// scoped to busy pods, to keep voluntary disruptions (node drains,
+// cluster-autoscaler/Karpenter consolidation) away from them until they are done.
 const labelTaskState = "pdcc/task-state"
 
 const (
