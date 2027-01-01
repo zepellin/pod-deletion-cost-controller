@@ -64,7 +64,7 @@ func NewRecorder() *Recorder {
 	metricsUnavailable := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "pdcc",
 		Name:      "metrics_unavailable_total",
-		Help:      "Total pods for which CPU metrics were unavailable, by namespace and reason (not_found or error).",
+		Help:      "Total pods for which CPU metrics were unavailable, by namespace and reason (not_found, no_container or error).",
 	}, []string{"namespace", "reason"})
 	leader := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "pdcc",
@@ -141,12 +141,13 @@ func (r *Recorder) CheckLiveness(staleAfter time.Duration) error {
 	return nil
 }
 
-// RecordAnnotationPatch increments the patch counter. result is "updated" or "error".
+// RecordAnnotationPatch increments the patch counter. result is "updated", "gone" or "error".
 func (r *Recorder) RecordAnnotationPatch(namespace, result string) {
 	r.annotationPatches.WithLabelValues(namespace, result).Inc()
 }
 
-// RecordMetricsUnavailable increments the unavailability counter. reason is "not_found" or "error".
+// RecordMetricsUnavailable increments the unavailability counter. reason is "not_found",
+// "no_container" or "error".
 func (r *Recorder) RecordMetricsUnavailable(namespace, reason string) {
 	r.metricsUnavailable.WithLabelValues(namespace, reason).Inc()
 }

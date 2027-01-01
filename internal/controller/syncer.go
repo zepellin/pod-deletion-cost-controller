@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -124,6 +125,12 @@ func (s *Syncer) SyncOnce(ctx context.Context) {
 
 	for i, target := range s.cfg.Targets {
 		if err := s.syncTarget(ctx, target, s.strategies[i], stats); err != nil {
+			if ctx.Err() != nil {
+				// Shutting down or no longer the leader. That is not a failure, and the
+				// cycle did not complete, so it is not recorded as one either.
+				s.log.Info("sync interrupted", "cause", context.Cause(ctx))
+				return
+			}
 			stats.errors = true
 			s.log.Error("target sync failed",
 				"namespace", target.Namespace,
@@ -156,11 +163,18 @@ func (s *Syncer) syncTarget(ctx context.Context, t config.Target, strat strategy
 		return fmt.Errorf("list pods: %w", err)
 	}
 
+	usage := s.readCPU(ctx, t)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	live := make(map[types.UID]bool, len(pods.Items))
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		live[pod.UID] = true
-		if err := s.syncPod(ctx, pod, t, strat, stats); err != nil {
+		if err := s.syncPod(ctx, pod, usage, strat, stats); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
 			stats.errors = true
 			s.log.Error("pod sync failed",
 				"pod", pod.Name,
@@ -177,7 +191,57 @@ func (s *Syncer) syncTarget(ctx context.Context, t config.Target, strat strategy
 	return nil
 }
 
-func (s *Syncer) syncPod(ctx context.Context, pod *corev1.Pod, t config.Target, strat strategy.Strategy, stats *syncStats) error {
+// cpuReadings holds the CPU usage of a target's pods for one cycle.
+type cpuReadings struct {
+	byPod map[string]*resource.Quantity
+	err   error // set if the metrics request failed, in which case byPod is empty
+}
+
+// forPod returns a pod's CPU usage. If it is unknown, cpu is nil and reason is the
+// value to report it under in pdcc_metrics_unavailable_total.
+func (r cpuReadings) forPod(name string) (cpu *resource.Quantity, reason string) {
+	cpu, listed := r.byPod[name]
+	switch {
+	case cpu != nil:
+		return cpu, ""
+	case r.err != nil:
+		return nil, "error"
+	case listed:
+		return nil, "no_container"
+	default:
+		// Typical right after a pod starts: metrics-server hasn't scraped it yet.
+		return nil, "not_found"
+	}
+}
+
+// readCPU fetches the CPU usage of all of a target's pods. A failure does not stop
+// the sync, because pods without a reading still need protecting, so it is logged
+// here, once per target rather than once per pod.
+func (s *Syncer) readCPU(ctx context.Context, t config.Target) cpuReadings {
+	log := s.log.With("namespace", t.Namespace, "selector", t.LabelSelector)
+
+	byPod, err := s.metrics.ListPodCPU(ctx, t.Namespace, t.LabelSelector, t.Containers)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("metrics unavailable, protecting all pods of this target", "err", err)
+		}
+		return cpuReadings{err: err}
+	}
+
+	unmatched := 0
+	for _, cpu := range byPod {
+		if cpu == nil {
+			unmatched++
+		}
+	}
+	if unmatched > 0 {
+		log.Warn("configured containers have no CPU metrics, protecting the affected pods",
+			"containers", t.Containers, "pods", unmatched)
+	}
+	return cpuReadings{byPod: byPod}
+}
+
+func (s *Syncer) syncPod(ctx context.Context, pod *corev1.Pod, usage cpuReadings, strat strategy.Strategy, stats *syncStats) error {
 	log := s.log.With("pod", pod.Name, "namespace", pod.Namespace)
 
 	// Skip pods not in the Running phase — Pending/Succeeded/Failed/Unknown pods
@@ -193,29 +257,19 @@ func (s *Syncer) syncPod(ctx context.Context, pod *corev1.Pod, t config.Target, 
 		return nil
 	}
 
-	d := s.decide(ctx, pod, t, strat, log)
+	d := s.decide(pod, usage, strat, log)
 	stats.recordPod(pod.Namespace, d.Class)
 	return s.reconcilePod(ctx, pod, d, log)
 }
 
-func (s *Syncer) decide(ctx context.Context, pod *corev1.Pod, t config.Target, strat strategy.Strategy, log *slog.Logger) strategy.Decision {
-	cpu, err := s.metrics.PodCPU(ctx, pod.Namespace, pod.Name, t.Containers)
-	if err != nil {
-		// NotFound means metrics-server hasn't scraped this pod yet (typical right after
-		// a pod starts). Any other error is transient. In both cases protect the pod.
-		if kerrors.IsNotFound(err) {
-			s.rec.RecordMetricsUnavailable(pod.Namespace, "not_found")
-			log.Debug("metrics not yet available")
-		} else {
-			s.rec.RecordMetricsUnavailable(pod.Namespace, "error")
-			log.Warn("metrics unavailable", "err", err)
-		}
-		d := strat.Decide(pod.UID, nil)
-		log.Debug("cost decided (no metrics)", "cost", d.Cost, "class", d.Class)
+func (s *Syncer) decide(pod *corev1.Pod, usage cpuReadings, strat strategy.Strategy, log *slog.Logger) strategy.Decision {
+	cpu, reason := usage.forPod(pod.Name)
+	d := strat.Decide(pod.UID, cpu)
+	if cpu == nil {
+		s.rec.RecordMetricsUnavailable(pod.Namespace, reason)
+		log.Debug("cost decided (no metrics)", "reason", reason, "cost", d.Cost, "class", d.Class)
 		return d
 	}
-
-	d := strat.Decide(pod.UID, &cpu)
 	log.Debug("cost decided", "cpu", cpu.String(), "cost", d.Cost, "class", d.Class)
 	return d
 }

@@ -1,12 +1,14 @@
 package controller_test
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,7 +16,6 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -163,32 +164,32 @@ func getTaskState(t *testing.T, ctx context.Context, ns, name string) string {
 	return pod.Labels[taskStateKey]
 }
 
-// cpuGetter returns a GetterFunc that returns pre-set CPU per pod name.
-// Pods not in the map get a NotFound error (simulates metrics not yet available).
-func cpuGetter(perPod map[string]string) metrics.Getter {
-	return metrics.GetterFunc(func(_ context.Context, _, podName string, _ []string) (resource.Quantity, error) {
-		if cpu, ok := perPod[podName]; ok {
-			return resource.MustParse(cpu), nil
+// cpuUsage builds a metrics response from CPU quantities per pod name. An empty
+// quantity stands for a pod whose metrics don't include the requested containers.
+func cpuUsage(perPod map[string]string) map[string]*resource.Quantity {
+	usage := make(map[string]*resource.Quantity, len(perPod))
+	for name, cpu := range perPod {
+		if cpu == "" {
+			usage[name] = nil
+			continue
 		}
-		return resource.Quantity{}, kerrors.NewNotFound(
-			schema.GroupResource{Group: "metrics.k8s.io", Resource: "pods"}, podName,
-		)
-	})
+		q := resource.MustParse(cpu)
+		usage[name] = &q
+	}
+	return usage
 }
 
-// cpuGetterWithCapture returns a GetterFunc that records the containers argument for inspection.
-func cpuGetterWithCapture(cpu string, gotContainers *[]string) metrics.Getter {
-	return metrics.GetterFunc(func(_ context.Context, _, _ string, containers []string) (resource.Quantity, error) {
-		cp := make([]string, len(containers))
-		copy(cp, containers)
-		*gotContainers = cp
-		return resource.MustParse(cpu), nil
+// cpuGetter returns a Getter that reports pre-set CPU per pod name. Pods not in
+// the map are absent from the response (metrics not yet available).
+func cpuGetter(perPod map[string]string) metrics.Getter {
+	return metrics.GetterFunc(func(context.Context, string, string, []string) (map[string]*resource.Quantity, error) {
+		return cpuUsage(perPod), nil
 	})
 }
 
 func transientErrorGetter() metrics.Getter {
-	return metrics.GetterFunc(func(_ context.Context, _, _ string, _ []string) (resource.Quantity, error) {
-		return resource.Quantity{}, &kerrors.StatusError{ErrStatus: metav1.Status{
+	return metrics.GetterFunc(func(context.Context, string, string, []string) (map[string]*resource.Quantity, error) {
+		return nil, &kerrors.StatusError{ErrStatus: metav1.Status{
 			Status: metav1.StatusFailure, Code: 503, Reason: metav1.StatusReasonServiceUnavailable,
 		}}
 	})
@@ -326,12 +327,70 @@ func TestSyncer_TransientMetricsError(t *testing.T) {
 
 	pod := newRunningPod(t, ctx, ns, "error-pod", map[string]string{"app": "test"})
 
-	// Non-NotFound error → still protects the pod.
-	syncer := newSyncer(t, defaultConfig(ns, "app=test", nil), transientErrorGetter())
+	// The metrics request fails → still protects the pod.
+	syncer, rec := newSyncerWithRecorder(t, defaultConfig(ns, "app=test", nil), transientErrorGetter())
 	syncer.SyncOnce(ctx)
 
 	if got := getDeletionCost(t, ctx, ns, pod.Name); got != "10000" {
 		t.Errorf("transient error pod: want annotation=10000, got %q", got)
+	}
+	assertMetric(t, rec, `pdcc_metrics_unavailable_total{namespace="`+ns+`",reason="error"} 1`)
+}
+
+func TestSyncer_NoMetricsForConfiguredContainers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ns := newNamespace(t, ctx)
+
+	pod := newRunningPod(t, ctx, ns, "typo-pod", map[string]string{"app": "test"})
+
+	// A misspelt container name must not make a working pod look idle.
+	syncer, rec := newSyncerWithRecorder(t, defaultConfig(ns, "app=test", []string{"mian"}), cpuGetter(map[string]string{pod.Name: ""}))
+	syncer.SyncOnce(ctx)
+
+	if got := getDeletionCost(t, ctx, ns, pod.Name); got != "10000" {
+		t.Errorf("unknown CPU usage: want annotation=10000, got %q", got)
+	}
+	if got := getTaskState(t, ctx, ns, pod.Name); got != "busy" {
+		t.Errorf("unknown CPU usage: want label=busy, got %q", got)
+	}
+	assertMetric(t, rec, `pdcc_metrics_unavailable_total{namespace="`+ns+`",reason="no_container"} 1`)
+}
+
+func TestSyncer_InterruptedCycleIsNotAnError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ns := newNamespace(t, ctx)
+
+	busy := newRunningPod(t, ctx, ns, "busy-pod", map[string]string{"app": "test"})
+	idle := newRunningPod(t, ctx, ns, "idle-pod", map[string]string{"app": "test"})
+
+	// Cancelling once the readings are in, as SIGTERM would, leaves every pod of
+	// this target still to be patched.
+	getter := metrics.GetterFunc(func(context.Context, string, string, []string) (map[string]*resource.Quantity, error) {
+		cancel()
+		return cpuUsage(map[string]string{busy.Name: "500m", idle.Name: "5m"}), nil
+	})
+
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	rec := telemetry.NewRecorder()
+	syncer, err := controller.New(testK8s, getter, defaultConfig(ns, "app=test", nil), log, rec)
+	if err != nil {
+		t.Fatalf("create syncer: %v", err)
+	}
+	syncer.SyncOnce(ctx)
+
+	if logs.Len() > 0 {
+		t.Errorf("shutting down must not log warnings or errors, got:\n%s", logs.String())
+	}
+	body := scrapeMetrics(t, rec)
+	for _, unwanted := range []string{"pdcc_sync_cycles_total", "pdcc_annotation_patches_total", "pdcc_metrics_unavailable_total"} {
+		if strings.Contains(body, unwanted+"{") {
+			t.Errorf("an interrupted cycle must not be recorded, got:\n%s", patchMetrics(body))
+			break
+		}
 	}
 }
 
@@ -398,17 +457,17 @@ func TestSyncer_PodDeletedMidCycleIsNotAnError(t *testing.T) {
 
 	pod := newRunningPod(t, ctx, ns, "vanishing-pod", map[string]string{"app": "test"})
 
-	// The metrics lookup happens after the pod is listed but before it is
+	// The metrics request happens after the pod is listed but before it is
 	// patched, so deleting from inside the getter reproduces a pod that goes
 	// away mid-cycle — routine during the scale-down this controller influences.
 	var grace int64
-	getter := metrics.GetterFunc(func(_ context.Context, _, podName string, _ []string) (resource.Quantity, error) {
-		if err := testK8s.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{
+	getter := metrics.GetterFunc(func(context.Context, string, string, []string) (map[string]*resource.Quantity, error) {
+		if err := testK8s.CoreV1().Pods(ns).Delete(ctx, pod.Name, metav1.DeleteOptions{
 			GracePeriodSeconds: &grace,
 		}); err != nil {
 			t.Errorf("delete pod mid-cycle: %v", err)
 		}
-		return resource.MustParse("500m"), nil
+		return cpuUsage(map[string]string{pod.Name: "500m"}), nil
 	})
 
 	syncer, rec := newSyncerWithRecorder(t, defaultConfig(ns, "app=test", nil), getter)
@@ -428,6 +487,15 @@ func TestSyncer_PodDeletedMidCycleIsNotAnError(t *testing.T) {
 	// A cycle whose only incident was a vanished pod is a clean cycle.
 	if !strings.Contains(body, `pdcc_sync_cycles_total{result="success"} 1`) {
 		t.Errorf("expected a successful sync cycle, got:\n%s", patchMetrics(body))
+	}
+}
+
+// assertMetric fails the test unless the exposition contains exactly this line.
+func assertMetric(t *testing.T, rec *telemetry.Recorder, want string) {
+	t.Helper()
+	body := scrapeMetrics(t, rec)
+	if !slices.Contains(strings.Split(body, "\n"), want) {
+		t.Errorf("expected metric %s, got:\n%s", want, patchMetrics(body))
 	}
 }
 
@@ -459,25 +527,36 @@ func TestSyncer_LabelSelectorFilters(t *testing.T) {
 	}
 }
 
-func TestSyncer_ContainerFilterPassedToGetter(t *testing.T) {
+func TestSyncer_OneMetricsRequestPerTarget(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	ns := newNamespace(t, ctx)
 
-	pod := newRunningPod(t, ctx, ns, "filter-pod", map[string]string{"app": "test"})
+	busy := newRunningPod(t, ctx, ns, "busy-pod", map[string]string{"app": "test"})
+	idle := newRunningPod(t, ctx, ns, "idle-pod", map[string]string{"app": "test"})
 
-	var gotContainers []string
-	getter := cpuGetterWithCapture("500m", &gotContainers)
-
-	cfg := defaultConfig(ns, "app=test", []string{"main"})
-	newSyncer(t, cfg, getter).SyncOnce(ctx)
-
-	if !reflect.DeepEqual(gotContainers, []string{"main"}) {
-		t.Errorf("container filter: getter received %v, want [main]", gotContainers)
+	type request struct {
+		namespace, selector string
+		containers          []string
 	}
-	// 500m > 100m threshold → busyCost
-	if got := getDeletionCost(t, ctx, ns, pod.Name); got != "10000" {
-		t.Errorf("container filter: want annotation=10000, got %q", got)
+	var got []request
+	getter := metrics.GetterFunc(func(_ context.Context, namespace, selector string, containers []string) (map[string]*resource.Quantity, error) {
+		got = append(got, request{namespace, selector, containers})
+		return cpuUsage(map[string]string{busy.Name: "500m", idle.Name: "5m"}), nil
+	})
+
+	newSyncer(t, defaultConfig(ns, "app=test", []string{"main"}), getter).SyncOnce(ctx)
+
+	// One request however many pods match, or the client-side rate limit would
+	// make a cycle take longer than syncInterval on large targets.
+	if want := []request{{ns, "app=test", []string{"main"}}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("metrics requests: got %v, want %v", got, want)
+	}
+	if got := getDeletionCost(t, ctx, ns, busy.Name); got != "10000" {
+		t.Errorf("busy pod: want annotation=10000, got %q", got)
+	}
+	if got := getDeletionCost(t, ctx, ns, idle.Name); got != "0" {
+		t.Errorf("idle pod: want annotation=0, got %q", got)
 	}
 }
 
@@ -569,11 +648,8 @@ func TestSyncer_EscalatingStrategy(t *testing.T) {
 
 	// Use a mutable variable so the same getter closure can simulate CPU changing between syncs.
 	cpuStr := "500m"
-	getter := metrics.GetterFunc(func(_ context.Context, _, name string, _ []string) (resource.Quantity, error) {
-		if name == pod.Name {
-			return resource.MustParse(cpuStr), nil
-		}
-		return resource.Quantity{}, nil
+	getter := metrics.GetterFunc(func(context.Context, string, string, []string) (map[string]*resource.Quantity, error) {
+		return cpuUsage(map[string]string{pod.Name: cpuStr}), nil
 	})
 
 	cfg := &config.Config{
